@@ -248,7 +248,7 @@ class ScheduleFrame:
         if not selected:
             messagebox.showwarning("Cảnh báo", "Vui lòng chọn môn học cần xóa!")
             return
-        if messagebox.askyesno("Xác nhận", "Xóa môn học này sẽ xóa TOÀN BỘ lịch học liên quan. Chắc chắn xóa?"):
+        if messagebox.askyesno("Xác nhận", "Xóa môn học này sẽ xóa TOÀN BỘ lịch học, lịch sử điểm danh và dữ liệu hiện diện của môn. Chắc chắn xóa?"):
             for item in selected:
                 sub_id = self.tree_sub.item(item, "values")[0]
                 self.db.delete_subject(sub_id)

@@ -56,6 +56,8 @@ class Camera:
 
         if not self.capture.isOpened():
             logger.error("Cannot open camera.")
+            self.capture.release()
+            self.capture = None
             return False
 
         self.capture.set(

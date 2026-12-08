@@ -3,3 +3,8 @@ __pycache__/
 logs/
 attendance.db
 .vscode/
+# Dữ liệu sinh trắc học, mô hình và bản sao lưu: không đưa lên kho mã
+data/faces/
+data/model/
+backup/
+eval/

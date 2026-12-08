@@ -1,178 +1,67 @@
 # utils/recognizer.py
+"""Định danh khuôn mặt: mô hình đã huấn luyện (nếu có) + ngưỡng khoảng cách."""
 
 from __future__ import annotations
 
-from typing import List, Tuple
-
-import cv2
-import face_recognition
 import numpy as np
 
+from utils import config
 from utils.helpers import logger
+from utils.preprocessing import detect_faces, encode_face
+from utils.tracking import UNKNOWN
 
 
 class Recognizer:
-    """
-    Face recognition manager.
-    """
-
-    SCALE_FACTOR = 0.25
-    TOLERANCE = 0.45
-
     def __init__(
         self,
-        known_encodings: List[np.ndarray],
-        known_student_ids: List[str],
+        known_encodings: list[np.ndarray],
+        known_student_ids: list[str],
+        model: dict | None = None,
     ) -> None:
-        self.known_encodings = known_encodings
-        self.known_student_ids = known_student_ids
+        self.model_note = ""
+        self.update_database(known_encodings, known_student_ids, model)
 
-        logger.info(
-            "Recognizer initialized with %d face encodings.",
-            len(self.known_encodings),
-        )
+    def update_database(self, known_encodings, known_student_ids, model: dict | None = None) -> None:
+        """Nạp lại dữ liệu mà không cần khởi động lại chương trình."""
+        self.known_encodings = np.array(known_encodings) if len(known_encodings) else np.empty((0, 128))
+        self.known_student_ids = np.array(known_student_ids, dtype=str)
+        self.classifier = None
+        self.tolerance = config.DEFAULT_TOLERANCE
+        self.model_note = "1-NN (chưa huấn luyện)"
 
-    def recognize(
-        self,
-        frame: np.ndarray,
-    ) -> List[Tuple[str, float, Tuple[int, int, int, int]]]:
-        """
-        Detect and recognize faces in a frame.
+        if model:
+            if set(model["classes"]) == set(known_student_ids):
+                self.classifier = model["classifier"]
+                self.tolerance = model["threshold"]
+                self.model_note = f"{model['name']}, ngưỡng {self.tolerance:.3f}"
+            else:
+                # Danh sách sinh viên đã thay đổi sau lần huấn luyện cuối
+                self.model_note = "Mô hình cũ, cần huấn luyện lại (đang dùng 1-NN)"
 
-        Returns:
-            [
-                (
-                    student_id,
-                    confidence,
-                    (top, right, bottom, left)
-                )
-            ]
-        """
+        logger.info("Recognizer: %d samples, %s", len(self.known_encodings), self.model_note)
 
-        try:
+    def identify(self, encoding: np.ndarray) -> tuple[str, float]:
+        """Trả (MSSV | 'Unknown', khoảng cách tới mẫu gần nhất của lớp được chọn)."""
+        if not len(self.known_encodings):
+            return UNKNOWN, 1.0
+        distances = np.linalg.norm(self.known_encodings - encoding, axis=1)
+        if self.classifier is not None:
+            label = str(self.classifier.predict(encoding.reshape(1, -1))[0])
+        else:
+            label = str(self.known_student_ids[int(np.argmin(distances))])
+        distance = float(distances[self.known_student_ids == label].min())
+        # Từ chối người lạ: bộ phân loại luôn trả một lớp nên phải chặn bằng ngưỡng
+        return (label if distance <= self.tolerance else UNKNOWN), distance
 
-            if frame is None:
-                return []
-
-            small_frame = cv2.resize(
-                frame,
-                (0, 0),
-                fx=self.SCALE_FACTOR,
-                fy=self.SCALE_FACTOR,
-            )
-
-            rgb_frame = cv2.cvtColor(
-                small_frame,
-                cv2.COLOR_BGR2RGB,
-            )
-
-            face_locations = face_recognition.face_locations(
-                rgb_frame
-            )
-
-            if not face_locations:
-                return []
-
-            face_encodings = face_recognition.face_encodings(
-                rgb_frame,
-                face_locations,
-            )
-
-            results = []
-
-            scale = int(1 / self.SCALE_FACTOR)
-
-            for face_encoding, location in zip(
-                face_encodings,
-                face_locations,
-            ):
-
-                student_id = "Unknown"
-                confidence = 0.0
-
-                if self.known_encodings:
-
-                    distances = face_recognition.face_distance(
-                        self.known_encodings,
-                        face_encoding,
-                    )
-
-                    best_match = int(np.argmin(distances))
-
-                    matches = face_recognition.compare_faces(
-                        self.known_encodings,
-                        face_encoding,
-                        tolerance=self.TOLERANCE,
-                    )
-
-                    if matches[best_match]:
-
-                        student_id = self.known_student_ids[
-                            best_match
-                        ]
-
-                        distance = float(
-                            distances[best_match]
-                        )
-
-                        confidence = (
-                            1.0 - distance
-                        ) * 100
-
-                        confidence = max(
-                            0.0,
-                            min(100.0, confidence),
-                        )
-
-                        confidence = round(
-                            confidence,
-                            2,
-                        )
-
-                top, right, bottom, left = location
-
-                location = (
-                    top * scale,
-                    right * scale,
-                    bottom * scale,
-                    left * scale,
-                )
-
-                results.append(
-                    (
-                        student_id,
-                        confidence,
-                        location,
-                    )
-                )
-
-            return results
-
-        except Exception as exc:
-            logger.exception(exc)
-            return []
-
-    def update_database(
-        self,
-        known_encodings: List[np.ndarray],
-        known_student_ids: List[str],
-    ) -> None:
-        """
-        Reload face encodings without restarting program.
-        """
-
-        self.known_encodings = known_encodings
-        self.known_student_ids = known_student_ids
-
-        logger.info(
-            "Recognizer database updated (%d faces).",
-            len(self.known_encodings),
-        )
+    def recognize(self, frame: np.ndarray) -> list[tuple[str, float, tuple]]:
+        """Nhận diện một ảnh đơn lẻ (dùng cho công cụ đánh giá)."""
+        results = []
+        for box in detect_faces(frame, config.DETECT_SCALE):
+            encoding = encode_face(frame, box)
+            if encoding is not None:
+                name, distance = self.identify(encoding)
+                results.append((name, distance, box))
+        return results
 
     def total_faces(self) -> int:
-        """
-        Return total registered faces.
-        """
-
-        return len(self.known_encodings)
-
+        return len(set(self.known_student_ids.tolist()))

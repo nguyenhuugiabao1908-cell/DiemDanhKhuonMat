@@ -23,6 +23,8 @@ class Database:
             )
 
             self.connection.row_factory = sqlite3.Row
+            # SQLite tắt khóa ngoại theo mặc định: phải bật để ON DELETE CASCADE có hiệu lực
+            self.connection.execute("PRAGMA foreign_keys = ON")
 
         return self.connection
 

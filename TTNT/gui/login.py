@@ -27,9 +27,8 @@ class LoginWindow:
         self.root.configure(bg="white")
         center_window(self.root, 750, 450)
 
-        # Mật khẩu điền sẵn
         self.username_var = tk.StringVar(value="admin")
-        self.password_var = tk.StringVar(value="admin123") # Chú ý: Đổi lại thành mật khẩu của bạn
+        self.password_var = tk.StringVar()
         self.show_pass_var = tk.BooleanVar(value=False)
 
         self._build_ui()
@@ -122,23 +121,7 @@ class LoginWindow:
             return
 
         try:
-            ok = False
-            tables = [row[0] for row in self.db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")]
-            target_table = None
-            for t in ["admin", "users", "accounts", "user"]:
-                if t in tables:
-                    target_table = t
-                    break
-            
-            if target_table:
-                user_data = self.db.fetchone(f"SELECT * FROM {target_table} WHERE username = ? AND password = ?", (username, password))
-                if user_data:
-                    ok = True
-
-            if not ok:
-                ok = self.db.verify_admin(username, password)
-
-            if not ok:
+            if not self.db.verify_admin(username, password):
                 messagebox.showerror("Lỗi", "Sai tên đăng nhập hoặc mật khẩu.")
                 return
 

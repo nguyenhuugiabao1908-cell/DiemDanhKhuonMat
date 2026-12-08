@@ -18,6 +18,8 @@ from gui.attendance import AttendanceFrame
 from gui.history import HistoryFrame
 from gui.register import RegisterFrame
 from gui.schedule import ScheduleFrame
+from gui.sessions import SessionsFrame
+from gui.training import TrainingFrame
 from utils.database import DatabaseManager
 from utils.helpers import center_window, modern_theme_colors
 
@@ -70,6 +72,8 @@ class DashboardWindow:
             ("Dashboard", self.show_home, "dashboard"),
             ("Quản lý sinh viên", self.show_register, "students"),
             ("Điểm danh", self.show_attendance, "attendance"),
+            ("Kết quả buổi học", self.show_sessions, "sessions"),
+            ("Huấn luyện mô hình", self.show_training, "training"),
             ("Lịch sử", self.show_history, "history"),
         ]
 
@@ -136,7 +140,7 @@ class DashboardWindow:
     def change_password(self) -> None:
         dialog = tk.Toplevel(self.root)
         dialog.title("Đổi mật khẩu Admin")
-        dialog.geometry("400x350")
+        dialog.geometry("400x420")
         dialog.resizable(False, False)
         dialog.configure(bg="white")
         dialog.grab_set()
@@ -150,36 +154,25 @@ class DashboardWindow:
         user_var = tk.StringVar(value="admin")
         ttk.Entry(frame, textvariable=user_var, font=("Segoe UI", 11)).pack(fill="x", pady=(4, 15))
 
-        tk.Label(frame, text="Nhập mật khẩu mới hoàn toàn:", bg="white", font=("Segoe UI", 10, "bold"), fg=self.colors["muted"]).pack(anchor="w")
+        tk.Label(frame, text="Mật khẩu hiện tại:", bg="white", font=("Segoe UI", 10, "bold"), fg=self.colors["muted"]).pack(anchor="w")
+        old_var = tk.StringVar()
+        ttk.Entry(frame, textvariable=old_var, show="*", font=("Segoe UI", 11)).pack(fill="x", pady=(4, 15))
+
+        tk.Label(frame, text="Mật khẩu mới (ít nhất 6 ký tự):", bg="white", font=("Segoe UI", 10, "bold"), fg=self.colors["muted"]).pack(anchor="w")
         pass_var = tk.StringVar()
         ttk.Entry(frame, textvariable=pass_var, show="*", font=("Segoe UI", 11)).pack(fill="x", pady=(4, 20))
 
         def save_new_password():
             username = user_var.get().strip()
             new_password = pass_var.get().strip()
-            if not username or not new_password:
-                messagebox.showwarning("Cảnh báo", "Vui lòng không để trống thông tin!", parent=dialog)
+            if len(new_password) < 6:
+                messagebox.showwarning("Cảnh báo", "Mật khẩu mới phải có ít nhất 6 ký tự!", parent=dialog)
                 return
-            try:
-                tables = [row[0] for row in self.db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")]
-                target_table = "users"
-                for t in ["admin", "users", "accounts", "user"]:
-                    if t in tables:
-                        target_table = t
-                        break
-                if target_table not in tables:
-                    self.db.execute(f"CREATE TABLE IF NOT EXISTS {target_table} (username TEXT PRIMARY KEY, password TEXT)")
-                
-                check_user = self.db.fetchone(f"SELECT * FROM {target_table} WHERE username = ?", (username,))
-                if check_user:
-                    self.db.execute(f"UPDATE {target_table} SET password = ? WHERE username = ?", (new_password, username))
-                else:
-                    self.db.execute(f"INSERT INTO {target_table} (username, password) VALUES (?, ?)", (username, new_password))
-                
-                messagebox.showinfo("Thành công", f"Đã lưu mật khẩu thành công cho tài khoản '{username}'!", parent=dialog)
+            if self.db.change_admin_password(username, old_var.get().strip(), new_password):
+                messagebox.showinfo("Thành công", "Đã đổi mật khẩu.", parent=dialog)
                 dialog.destroy()
-            except Exception as e:
-                messagebox.showerror("Lỗi CSDL", f"Không thể lưu mật khẩu.\nChi tiết: {e}", parent=dialog)
+            else:
+                messagebox.showerror("Lỗi", "Sai tên đăng nhập hoặc mật khẩu hiện tại.", parent=dialog)
 
         tk.Button(
             frame, text="Xác nhận đổi mật khẩu", command=save_new_password, 
@@ -593,6 +586,16 @@ class DashboardWindow:
         if self.content_frame is None: return
         AttendanceFrame(self.content_frame, self.db, self.base_dir)
 
+    def show_sessions(self) -> None:
+        self.clear_content()
+        if self.content_frame is None: return
+        SessionsFrame(self.content_frame, self.db, self.base_dir)
+
+    def show_training(self) -> None:
+        self.clear_content()
+        if self.content_frame is None: return
+        TrainingFrame(self.content_frame, self.db, self.base_dir)
+
     def show_history(self) -> None:
         self.clear_content()
         if self.content_frame is None: return
@@ -661,10 +664,11 @@ class DashboardWindow:
                 
                 absent_list = ""
                 if hasattr(self, 'absent_tree') and self.absent_tree:
-                    for child in self.absent_tree.get_children():
+                    # Không gửi họ tên, MSSV ra dịch vụ bên ngoài
+                    for number, child in enumerate(self.absent_tree.get_children(), 1):
                         v = self.absent_tree.item(child)["values"]
-                        if v: 
-                            absent_list += f"- {v[1]} ({v[0]}): vắng {v[3]} ({v[4]})\n"
+                        if v:
+                            absent_list += f"- Sinh viên {number}: vắng {v[3]}, muộn {v[4]}\n"
                 
                 if not absent_list: 
                     absent_list = "Không có sinh viên nào vắng mặt nguy hiểm."

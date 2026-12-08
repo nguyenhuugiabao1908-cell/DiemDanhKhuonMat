@@ -12,7 +12,9 @@ import shutil # Thêm thư viện này để xóa thư mục
 
 from utils.camera import Camera
 from utils.database import DatabaseManager
-from utils.face_encoder import FaceEncoder
+from utils.face_encoder import FaceEncoder, extract_samples, find_duplicate
+from utils.preprocessing import assess_quality, write_image
+from utils.trainer import delete_model
 from utils.helpers import modern_theme_colors, validate_email, validate_phone
 from models.student import Student
 
@@ -56,6 +58,7 @@ class RegisterFrame:
     def _build_ui(self) -> None:
         wrapper = tk.Frame(self.parent, bg=self.colors["bg"])
         wrapper.pack(fill="both", expand=True)
+        wrapper.bind("<Destroy>", lambda e: self._release() if e.widget is wrapper else None)
 
         left = tk.Frame(
             wrapper, bg="white", highlightthickness=1,
@@ -90,6 +93,14 @@ class RegisterFrame:
         tk.Button(camera_btns, text="Mở Camera", command=self.start_camera, bg="#16a34a", fg="white", bd=0, pady=8, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=(0, 2))
         tk.Button(camera_btns, text="Chụp ảnh", command=self.capture_face, bg="#2563eb", fg="white", bd=0, pady=8, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=2)
         tk.Button(camera_btns, text="Tắt Camera", command=self.stop_camera, bg="#dc2626", fg="white", bd=0, pady=8, cursor="hand2", font=("Segoe UI", 9, "bold")).pack(side="left", expand=True, fill="x", padx=(2, 0))
+
+        tk.Button(
+            left, text="Chụp tự động 5 góc mặt", command=self.guided_capture,
+            bg="#0d9488", fg="white", bd=0, pady=8, cursor="hand2", font=("Segoe UI", 10, "bold")
+        ).pack(fill="x", padx=16, pady=(0, 6))
+        self.guide_var = tk.StringVar()
+        tk.Label(left, textvariable=self.guide_var, bg="white", fg="#0f766e", wraplength=360,
+                 font=("Segoe UI", 11, "bold")).pack(fill="x", padx=16)
 
         tk.Button(
             left, text="Mã hóa & Lưu khuôn mặt", command=self.encode_and_save_face,
@@ -336,7 +347,8 @@ class RegisterFrame:
         status_filter = getattr(self, "status_filter_var", tk.StringVar(value="Tất cả")).get()
 
         students = self.db.get_students()
-        
+        counts = self.db.sample_counts()
+
         # --- TỰ ĐỘNG CẬP NHẬT DANH SÁCH LỚP VÀO DROPDOWN ---
         if hasattr(self, "class_combobox") and students:
             classes = sorted(list(set(row["class_name"] for row in students if row["class_name"])))
@@ -350,11 +362,8 @@ class RegisterFrame:
             if class_filter != "Tất cả" and cls_name != class_filter:
                 continue
 
-            # --- THUẬT TOÁN KIỂM TRA TRẠNG THÁI KHUÔN MẶT ---
-            faces_dir = self.base_dir / "data" / "faces" / mssv
-            is_registered = False
-            if faces_dir.exists() and any(faces_dir.glob("*.jpg")):
-                is_registered = True
+            # Trạng thái lấy từ CSDL (nơi bộ nhận diện thực sự đọc dữ liệu)
+            is_registered = mssv in counts
 
             # 2. Áp dụng Bộ lọc Trạng thái
             if status_filter == "Đã đăng ký" and not is_registered:
@@ -364,7 +373,7 @@ class RegisterFrame:
 
             # 3. Gắn nhãn trạng thái và Tag màu
             if is_registered:
-                face_status = "✅ Đã đăng ký"
+                face_status = f"✅ Đã đăng ký ({counts[mssv][0]} ảnh)"
                 row_tag = "registered"
             else:
                 face_status = "❌ Chưa đăng ký"
@@ -417,11 +426,8 @@ class RegisterFrame:
                 mssv = str(item['values'][0])
 
                 # 1. Xóa thông tin khỏi Database
+                # Khóa ngoại ON DELETE CASCADE xóa luôn véc-tơ, điểm danh và hiện diện
                 self.db.delete_student(mssv)
-                try:
-                    self.db.execute("DELETE FROM attendance WHERE student_id = ?", (mssv,))
-                    self.db.execute("DELETE FROM attendance_history WHERE student_id = ?", (mssv,))
-                except: pass
 
                 # 2. Xóa thư mục ảnh
                 faces_dir = self.base_dir / "data" / "faces" / mssv
@@ -429,6 +435,8 @@ class RegisterFrame:
                     try: shutil.rmtree(faces_dir)
                     except: pass
 
+            # Mô hình đã huấn luyện chứa véc-tơ của người bị xóa nên cũng phải bỏ
+            delete_model(self.base_dir / "data" / "model")
             messagebox.showinfo("Thành công", f"Đã xóa triệt để {count} sinh viên thành công.")
             self.load_students()
 
@@ -638,170 +646,156 @@ class RegisterFrame:
             messagebox.showwarning("Cảnh báo", "Bạn phải Mở Camera trước.")
             return
 
-        faces_dir = self.base_dir / "data" / "faces" / self.current_student_id
-        faces_dir.mkdir(parents=True, exist_ok=True)
-        file_path = faces_dir / f"{self.current_student_id}_{len(list(faces_dir.glob('*.jpg'))) + 1}.jpg"
-
-        if self.camera.save_frame(str(file_path)):
-            self.captured_paths.append(file_path)
-            messagebox.showinfo("Thành công", f"Đã chụp ảnh thành công.\nHãy bấm [Mã hóa & Lưu] để hệ thống AI kiểm duyệt.")
-        else:
+        file_path = self._next_image_path(self.current_student_id)
+        frame = self.camera.read()
+        if frame is None:
             messagebox.showerror("Lỗi", "Không thể lưu ảnh.")
+            return
+        quality = assess_quality(frame)
+        if not quality.ok:
+            messagebox.showwarning("Ảnh chưa đạt", quality.message)
+            return
+        write_image(file_path, frame)
+        self.captured_paths.append(file_path)
+        messagebox.showinfo("Thành công", "Đã chụp ảnh đạt chất lượng.\nHãy bấm [Mã hóa & Lưu].")
+
+    def _next_image_path(self, student_id: str) -> Path:
+        folder = self.base_dir / "data" / "faces" / student_id
+        folder.mkdir(parents=True, exist_ok=True)
+        number = 1
+        while (folder / f"{student_id}_{number}.jpg").exists():
+            number += 1
+        return folder / f"{student_id}_{number}.jpg"
+
+    POSES = ["Nhìn thẳng vào camera", "Quay mặt nhẹ sang trái", "Quay mặt nhẹ sang phải",
+             "Hơi ngẩng mặt lên", "Hơi cúi mặt xuống"]
+
+    def guided_capture(self) -> None:
+        """Thu thập dữ liệu: hướng dẫn từng tư thế, tự chụp khi ảnh đạt chất lượng."""
+        if not self.current_student_id:
+            messagebox.showwarning("Cảnh báo", "Bạn phải chọn một sinh viên ở bảng bên phải trước khi chụp.")
+            return
+        self.start_camera()
+        if not self.camera_running:
+            return
+        student_id = self.current_student_id
+        state = {"pose": 0, "tries": 0}
+
+        def prompt(extra: str = "") -> None:
+            self.guide_var.set(f"[{state['pose'] + 1}/{len(self.POSES)}] {self.POSES[state['pose']]}\n{extra}")
+
+        def attempt() -> None:
+            if not self.camera_running or self.current_student_id != student_id:
+                self.guide_var.set("Đã hủy chụp tự động.")
+                return
+            frame = self.camera.read()
+            quality = assess_quality(frame, 0.5) if frame is not None else None
+            if quality is None or not quality.ok:
+                state["tries"] += 1
+                if state["tries"] > 40:
+                    self.guide_var.set("Không chụp được ảnh đạt yêu cầu. Kiểm tra ánh sáng và thử lại.")
+                    return
+                prompt(quality.message if quality else "Đang chờ camera...")
+                self.preview_label.after(600, attempt)
+                return
+            write_image(self._next_image_path(student_id), frame)
+            state["pose"] += 1
+            state["tries"] = 0
+            if state["pose"] == len(self.POSES):
+                self.guide_var.set("Đã chụp đủ 5 ảnh. Đang mã hóa...")
+                self.encode_and_save_face()
+                return
+            prompt("Đã chụp. Chuyển tư thế tiếp theo.")
+            self.preview_label.after(1800, attempt)
+
+        prompt("Chuẩn bị...")
+        self.preview_label.after(1800, attempt)
 
     def encode_and_save_face(self) -> None:
         if not self.current_student_id:
             messagebox.showwarning("Cảnh báo", "Bạn chưa chọn sinh viên nào.")
             return
 
-        faces_dir = self.base_dir / "data" / "faces" / self.current_student_id
-        image_files = list(faces_dir.glob("*.jpg"))
-        
+        student_id = self.current_student_id
+        faces_dir = self.base_dir / "data" / "faces" / student_id
+        image_files = sorted(faces_dir.glob("*.jpg"))
         if not image_files:
             messagebox.showwarning("Cảnh báo", "Không tìm thấy ảnh nào! Vui lòng bấm 'Chụp ảnh' trước.")
             return
 
-        # ==========================================
-        # 1. TẠO POPUP GIAO DIỆN (MAIN THREAD)
-        # ==========================================
         progress_dialog = tk.Toplevel(self.tree.winfo_toplevel())
-        progress_dialog.title("AI Engine Processing")
-        progress_dialog.geometry("380x160")
+        progress_dialog.title("Đang xử lý")
+        progress_dialog.geometry("380x130")
         progress_dialog.resizable(False, False)
         progress_dialog.configure(bg="white")
-        progress_dialog.grab_set() 
-        
-        tk.Label(progress_dialog, text="🤖 ĐANG PHÂN TÍCH SINH TRẮC HỌC", bg="white", fg="#4f46e5", font=("Segoe UI", 11, "bold")).pack(pady=(20, 10))
-        
-        progress_var = tk.DoubleVar()
-        progress_bar = ttk.Progressbar(progress_dialog, variable=progress_var, maximum=100, length=300)
+        progress_dialog.grab_set()
+        tk.Label(progress_dialog, text="Tiền xử lý và trích xuất đặc trưng", bg="white", fg="#4f46e5",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(20, 10))
+        progress_bar = ttk.Progressbar(progress_dialog, maximum=len(image_files), length=300)
         progress_bar.pack(pady=5)
-        
-        status_label = tk.Label(progress_dialog, text="Khởi động engine AI... 0%", bg="white", fg="#64748b", font=("Segoe UI", 9))
-        status_label.pack()
 
-        # HÀM BẢO VỆ GIAO DIỆN: Chỉ cập nhật UI thông qua Main Thread
-        def update_ui_safe(value, text):
-            progress_var.set(value)
-            status_label.config(text=text)
+        results: list[tuple] = []
 
-        # ==========================================
-        # 2. HÀM CHẠY NGẦM (CHỈ TÍNH TOÁN, KHÔNG ĐỤNG VÀO UI)
-        # ==========================================
-        def process_ai():
-            import time
-            import cv2
-            
-            try:
-                encoder = FaceEncoder()
-                count = 0
-                error_msg = ""
-                duplicate_owner_id = None # Biến lưu kẻ gian lận
-                
-                # Giao tiếp với Main Thread để đổi chữ
-                progress_dialog.after(0, lambda: update_ui_safe(5, "Đang tải dữ liệu an ninh..."))
-                known_encodings, known_ids = encoder.load_all_encodings()
-                
-                for img_path in image_files:
-                    progress_dialog.after(0, lambda: update_ui_safe(15, "Đang đọc dữ liệu điểm ảnh..."))
-                    time.sleep(0.2) 
-                    
-                    image = cv2.imread(str(img_path))
-                    if image is None: continue
-                        
-                    progress_dialog.after(0, lambda: update_ui_safe(35, "Đang kiểm tra độ sắc nét (Blur Check)..."))
-                    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                    blur_score = cv2.Laplacian(gray, cv2.CV_64F).var()
-                    
-                    if blur_score < 70: 
-                        error_msg = f"Ảnh quá mờ (Điểm chất lượng: {blur_score:.1f}/70).\nVui lòng giữ chắc tay và chụp lại!"
-                        break
-                        
-                    progress_dialog.after(0, lambda: update_ui_safe(55, "Quét không gian khuôn mặt 3D..."))
-                    try:
-                        import face_recognition
-                        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-                        face_locations = face_recognition.face_locations(rgb_image)
-                        
-                        if len(face_locations) == 0:
-                            error_msg = "AI không tìm thấy khuôn mặt nào trong ảnh!"
-                            break
-                        elif len(face_locations) > 1:
-                            error_msg = f"Phát hiện {len(face_locations)} người trong khung hình!"
-                            break
-                    except ImportError: pass 
-                        
-                    progress_dialog.after(0, lambda: update_ui_safe(75, "Đang phân tích & đối chiếu an ninh..."))
-                    encoding = encoder.get_face_encoding(image)
-                    
-                    if encoding is not None:
-                        is_duplicate = False
-                        if known_encodings:
-                            import face_recognition
-                            face_distances = face_recognition.face_distance(known_encodings, encoding)
-                            for i, distance in enumerate(face_distances):
-                                if distance < 0.45:
-                                    owner_id = known_ids[i]
-                                    if owner_id != self.current_student_id:
-                                        # Nắm cổ kẻ gian lận, chuyển về Main Thread xử lý Database
-                                        duplicate_owner_id = owner_id 
-                                        is_duplicate = True
-                                        break
-                                        
-                        if is_duplicate: break 
-                            
-                        progress_dialog.after(0, lambda: update_ui_safe(90, "Kiểm duyệt thành công! Đang lưu DB..."))
-                        if encoder.save_encoding(self.current_student_id, encoding, str(img_path)):
-                            count += 1
-                    else:
-                        error_msg = "Không thể mã hóa khuôn mặt này!"
-                        break
-                
-                progress_dialog.after(0, lambda: update_ui_safe(100, "Hoàn tất!"))
-                
-                # Trả kết quả về Main Thread an toàn
-                progress_dialog.after(300, lambda: finish_process(count, error_msg, duplicate_owner_id))
-                
-            except Exception as exc:
-                progress_dialog.after(0, lambda: handle_error(str(exc)))
+        # Luồng nền chỉ tính toán; giao diện và CSDL ở luồng chính
+        def work() -> None:
+            for path in image_files:
+                try:
+                    samples, message = extract_samples(path)
+                except Exception as exc:
+                    samples, message = [], str(exc)
+                results.append((path, samples, message))
 
-        # ==========================================
-        # 3. XỬ LÝ KẾT QUẢ VÀ DATABASE (MAIN THREAD)
-        # ==========================================
-        def finish_process(count, error_msg, duplicate_owner_id):
-            progress_dialog.destroy()
-            
-            # Luồng chính tự do gọi Database mà không sợ bị chặn
-            if duplicate_owner_id:
-                owner_info = self.db.fetchone("SELECT full_name FROM students WHERE student_id = ?", (duplicate_owner_id,))
-                owner_name = owner_info["full_name"] if owner_info else duplicate_owner_id
-                error_msg = f"🚫 PHÁT HIỆN GIAN LẬN 🚫\nKhuôn mặt này đã được đăng ký bởi sinh viên:\n{owner_name} ({duplicate_owner_id})\n\nVui lòng không sử dụng khuôn mặt của người khác!"
-
-            if error_msg:
-                messagebox.showerror("AI Reject (Từ chối duyệt)", error_msg)
-                
-                # Dọn rác triệt để
-                import os
-                for img_path in image_files:
-                    try: os.remove(str(img_path)) 
-                    except: pass
-                try: faces_dir.rmdir() 
-                except: pass
-                
-                self.load_students() 
-                
-            elif count > 0:
-                messagebox.showinfo("Thành công", f"Đã mã hóa 100% thành công cho sinh viên {self.current_student_id}.")
-                self.load_students() 
-            else:
-                messagebox.showwarning("Cảnh báo", "Xử lý thất bại. Vui lòng thử lại.")
-
-        def handle_error(err):
-            progress_dialog.destroy()
-            messagebox.showerror("Lỗi hệ thống", f"Tiến trình bị gián đoạn:\n{err}")
-
-        # KÍCH HOẠT LUỒNG CHẠY NGẦM
         import threading
-        threading.Thread(target=process_ai, daemon=True).start()
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def poll() -> None:
+            progress_bar["value"] = len(results)
+            if thread.is_alive():
+                progress_dialog.after(200, poll)
+                return
+            progress_dialog.destroy()
+            self._save_samples(student_id, results)
+
+        poll()
+
+    def _save_samples(self, student_id: str, results: list[tuple]) -> None:
+        known_encodings, known_ids = FaceEncoder().load_all_encodings()
+        saved, rejected = 0, []
+        # Chỉ xóa tệp ảnh mới chụp; ảnh đã đăng ký trước đó được giữ lại
+        registered = {Path(r["image_path"] or "").name for r in self.db.load_samples()
+                      if r["student_id"] == student_id}
+        for path, samples, message in results:
+            owner = find_duplicate(samples, known_encodings, known_ids, student_id)
+            if owner:
+                info = self.db.get_student(owner)
+                name = info["full_name"] if info else owner
+                if path.name not in registered:
+                    path.unlink(missing_ok=True)
+                rejected.append(f"{path.name}: khuôn mặt đã được đăng ký bởi {name} ({owner})")
+            elif samples:
+                self.db.replace_image_samples(student_id, str(path), samples)
+                saved += 1
+            else:
+                if path.name not in registered:
+                    path.unlink(missing_ok=True)
+                rejected.append(f"{path.name}: {message}")
+
+        self.load_students()
+        self.guide_var.set("")
+        summary = f"Đã lưu {saved} ảnh cho sinh viên {student_id}."
+        if rejected:
+            summary += "\n\nẢnh bị loại:\n" + "\n".join(rejected[:8])
+        if saved:
+            messagebox.showinfo("Kết quả", summary + "\n\nHãy huấn luyện lại mô hình ở mục 'Huấn luyện'.")
+        else:
+            messagebox.showerror("Từ chối", summary)
+
+    def _release(self) -> None:
+        """Giải phóng camera khi chuyển sang màn hình khác."""
+        if self.camera_running:
+            self.camera_running = False
+            self.camera.stop()
 
     def stop_camera(self) -> None:
         if not self.camera_running: return
@@ -905,12 +899,8 @@ class RegisterFrame:
             return
             
         faces_dir = self.base_dir / "data" / "faces" / mssv
-        image_files = list(faces_dir.glob("*.jpg"))
-        
-        if not image_files:
-            messagebox.showerror("Lỗi", "Không tìm thấy file ảnh vật lý trong thư mục!")
-            return
-            
+        image_files = sorted(faces_dir.glob("*.jpg"))
+
         # 3. Tạo Popup hiển thị
         dialog = tk.Toplevel(self.tree.winfo_toplevel())
         dialog.title(f"Quản lý ảnh AI - {name}")
@@ -925,6 +915,8 @@ class RegisterFrame:
         # 4. Hiển thị ảnh bằng thư viện PIL
         try:
             from PIL import Image, ImageTk
+            if not image_files:
+                raise FileNotFoundError("không còn tệp ảnh, chỉ còn véc-tơ trong CSDL")
             img_path = image_files[0] # Lấy ảnh đầu tiên đang lưu
             img = Image.open(img_path)
             # Crop/Resize ảnh về hình vuông cho đẹp
@@ -942,7 +934,11 @@ class RegisterFrame:
             if messagebox.askyesno("Xác nhận nguy hiểm", f"Bạn có chắc chắn muốn XÓA ảnh khuôn mặt của {name} không?\n\nHành động này không thể hoàn tác, sinh viên sẽ phải đứng trước camera để chụp lại.", parent=dialog):
                 import shutil
                 try:
-                    shutil.rmtree(faces_dir) # Xóa sạch thư mục chứa ảnh của SV này
+                    if faces_dir.exists():
+                        shutil.rmtree(faces_dir) # Xóa sạch thư mục chứa ảnh của SV này
+                    # Xóa cả véc-tơ và mô hình, nếu không người này vẫn bị nhận diện
+                    self.db.delete_face_data(mssv)
+                    delete_model(self.base_dir / "data" / "model")
                     messagebox.showinfo("Thành công", f"Đã xóa dữ liệu khuôn mặt của {name}.", parent=dialog)
                     dialog.destroy()
                     self.load_students() # Load lại bảng để Trạng thái chuyển thành màu Đỏ

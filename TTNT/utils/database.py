@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import pickle
+import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 
+import bcrypt
+import numpy as np
+
 from database.database import Database
+from database.schema import SCHEMA
 from models.student import Student
 from utils.helpers import logger
 
@@ -19,28 +25,46 @@ class DatabaseManager:
     def __init__(self) -> None:
         self.db = Database()
         self.conn = self.db.connect()
-        self._create_extra_tables()
+        self._ensure_schema()
 
-    def _create_extra_tables(self) -> None:
-        """Tạo bảng class_schedules để lưu cấu hình lịch học"""
-        try:
-            self.execute(
-                """
-                CREATE TABLE IF NOT EXISTS class_schedules (
-                    class_name TEXT PRIMARY KEY,
-                    start_date TEXT,
-                    learning_days TEXT
-                )
-                """
-            )
-            # Tự động chèn thêm cột end_date nếu bảng cũ chưa có
-            try:
-                self.execute("ALTER TABLE class_schedules ADD COLUMN end_date TEXT")
-            except:
-                pass # Cột đã tồn tại, bỏ qua
-        except Exception as exc:
-            from utils.helpers import logger
-            logger.exception("Could not create extra tables: %s", exc)
+    def _table_exists(self, name: str) -> bool:
+        return self.fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)) is not None
+
+    def _ensure_schema(self) -> None:
+        """Tạo bảng còn thiếu; sao lưu CSDL cũ trước khi nâng cấp."""
+        upgrading = self._table_exists("students") and not self._table_exists("face_samples")
+        if upgrading:
+            self._backup()
+        migrate = not self._table_exists("face_samples")
+
+        self.conn.executescript(SCHEMA)
+        columns = [r["name"] for r in self.fetchall("PRAGMA table_info(class_schedules)")]
+        if "end_date" not in columns:
+            self.execute("ALTER TABLE class_schedules ADD COLUMN end_date TEXT")
+
+        if migrate:
+            self._migrate_old_encodings()
+        if self.fetchone("SELECT 1 FROM admins LIMIT 1") is None:
+            self.execute("INSERT INTO admins(username, password) VALUES(?, ?)",
+                         ("admin", self._hash("admin123")))
+
+    def _backup(self) -> None:
+        folder = Path(__file__).resolve().parent.parent / "backup"
+        folder.mkdir(exist_ok=True)
+        target = folder / f"attendance_{datetime.now():%Y%m%d_%H%M%S}.db"
+        copy = sqlite3.connect(target)
+        with copy:
+            self.conn.backup(copy)
+        copy.close()
+        logger.info("Backed up database to %s", target)
+
+    def _migrate_old_encodings(self) -> None:
+        """Chuyển véc-tơ (pickle) của bảng cũ sang bảng face_samples."""
+        rows = self.fetchall(
+            "SELECT f.* FROM face_encodings f JOIN students s ON s.student_id = f.student_id")
+        for row in rows:
+            self.add_face_sample(row["student_id"], pickle.loads(row["encoding"]),
+                                 row["image_path"] or "", "original")
 
     # ==========================================================
     # Generic
@@ -223,101 +247,116 @@ class DatabaseManager:
         )
 
     # ==========================================================
-    # Face Encoding
+    # Dữ liệu khuôn mặt (nhiều mẫu cho mỗi sinh viên)
     # ==========================================================
 
-    def save_encoding(
-        self,
-        student_id: str,
-        encoding,
-        image_path: str,
-    ) -> bool:
-
-        try:
-
-            binary = pickle.dumps(encoding)
-
-            if self.fetchone(
-                """
-                SELECT id
-                FROM face_encodings
-                WHERE student_id=?
-                """,
-                (student_id,),
-            ):
-
-                self.execute(
-                    """
-                    UPDATE face_encodings
-                    SET
-                        encoding=?,
-                        image_path=?
-                    WHERE student_id=?
-                    """,
-                    (
-                        binary,
-                        image_path,
-                        student_id,
-                    ),
-                )
-
-            else:
-
-                self.execute(
-                    """
-                    INSERT INTO face_encodings(
-                        student_id,
-                        encoding,
-                        image_path
-                    )
-                    VALUES(?,?,?)
-                    """,
-                    (
-                        student_id,
-                        binary,
-                        image_path,
-                    ),
-                )
-
-            logger.info(
-                "Saved encoding %s",
-                student_id,
-            )
-
-            return True
-
-        except Exception as exc:
-
-            logger.exception(exc)
-
-            return False
-
-    # ----------------------------------------------------------
-
-    def load_encodings(self):
-
-        rows = self.fetchall(
-            """
-            SELECT *
-            FROM face_encodings
-            """
+    def add_face_sample(self, student_id: str, encoding, image_path: str, augmentation: str) -> None:
+        self.execute(
+            "INSERT INTO face_samples(student_id, encoding, image_path, augmentation) VALUES(?,?,?,?)",
+            (student_id, np.asarray(encoding, dtype=np.float64).tobytes(), image_path, augmentation),
         )
 
-        encodings = []
+    def replace_image_samples(self, student_id: str, image_path: str, samples) -> None:
+        """Ghi lại các véc-tơ của một ảnh (gọi nhiều lần không bị trùng)."""
+        name = Path(image_path).name
+        for row in self.fetchall("SELECT id, image_path FROM face_samples WHERE student_id=?", (student_id,)):
+            if Path(row["image_path"] or "").name == name:
+                self.execute("DELETE FROM face_samples WHERE id=?", (row["id"],))
+        for augmentation, encoding in samples:
+            self.add_face_sample(student_id, encoding, image_path, augmentation)
 
-        for row in rows:
+    def load_samples(self) -> list[dict]:
+        rows = self.fetchall(
+            "SELECT student_id, encoding, image_path, augmentation FROM face_samples ORDER BY id")
+        return [dict(row, encoding=np.frombuffer(row["encoding"], dtype=np.float64)) for row in rows]
 
-            encodings.append(
-                {
-                    "student_id": row["student_id"],
-                    "encoding": pickle.loads(
-                        row["encoding"]
-                    ),
-                    "image_path": row["image_path"],
-                }
-            )
+    def sample_counts(self) -> dict[str, tuple[int, int]]:
+        """{MSSV: (số ảnh gốc, số véc-tơ)}"""
+        rows = self.fetchall(
+            "SELECT student_id, COUNT(DISTINCT image_path) AS images, COUNT(*) AS samples "
+            "FROM face_samples GROUP BY student_id")
+        return {r["student_id"]: (r["images"], r["samples"]) for r in rows}
 
-        return encodings
+    def delete_face_data(self, student_id: str) -> None:
+        """Xóa toàn bộ véc-tơ của sinh viên, kể cả bảng cũ."""
+        self.execute("DELETE FROM face_samples WHERE student_id=?", (student_id,))
+        self.execute("DELETE FROM face_encodings WHERE student_id=?", (student_id,))
+
+    # ==========================================================
+    # Buổi học và thời gian hiện diện
+    # ==========================================================
+
+    def get_or_create_session(self, class_name: str, subject_id: str, session_date: str,
+                              start_time: str, end_time: str) -> dict:
+        """Mỗi lớp - môn có một buổi trong ngày; mở lại thì tiếp tục buổi cũ."""
+        key = (class_name, subject_id, session_date)
+        query = "SELECT * FROM class_sessions WHERE class_name=? AND subject_id=? AND session_date=?"
+        row = self.fetchone(query, key)
+        if row is None:
+            self.execute(
+                "INSERT INTO class_sessions(class_name, subject_id, session_date, start_time, end_time) "
+                "VALUES(?,?,?,?,?)", key + (start_time, end_time))
+        elif end_time > row["end_time"]:
+            self.execute("UPDATE class_sessions SET end_time=? WHERE id=?", (end_time, row["id"]))
+        return dict(self.fetchone(query, key))
+
+    def get_session(self, session_id: int):
+        return self.fetchone("SELECT * FROM class_sessions WHERE id=?", (session_id,))
+
+    def list_sessions(self, class_name: str, subject_id: str | None = None) -> list:
+        query = ("SELECT c.*, s.subject_name FROM class_sessions c "
+                 "JOIN subjects s ON s.subject_id = c.subject_id WHERE c.class_name=?")
+        params = [class_name]
+        if subject_id:
+            query += " AND c.subject_id=?"
+            params.append(subject_id)
+        return self.fetchall(query + " ORDER BY c.session_date DESC, c.start_time DESC", tuple(params))
+
+    def delete_session(self, session_id: int) -> None:
+        """Xóa buổi học cùng dữ liệu hiện diện và lượt điểm danh của lớp trong buổi đó."""
+        session = self.get_session(session_id)
+        if session is None:
+            return
+        self.execute(
+            "DELETE FROM attendance WHERE attendance_date=? AND subject_id=? "
+            "AND student_id IN (SELECT student_id FROM students WHERE class_name=?)",
+            (session["session_date"], session["subject_id"], session["class_name"]))
+        self.execute("DELETE FROM class_sessions WHERE id=?", (session_id,))
+
+    def add_monitored(self, session_id: int, seconds: float, last_monitored: str) -> None:
+        self.execute(
+            "UPDATE class_sessions SET monitored_seconds = monitored_seconds + ?, last_monitored=? WHERE id=?",
+            (seconds, last_monitored, session_id))
+
+    def open_interval(self, session_id: int, student_id: str, ts: str) -> int:
+        cursor = self.conn.execute(
+            "INSERT INTO presence_intervals(session_id, student_id, start_ts, end_ts) VALUES(?,?,?,?)",
+            (session_id, student_id, ts, ts))
+        self.conn.commit()
+        return cursor.lastrowid
+
+    def extend_interval(self, interval_id: int, ts: str) -> None:
+        self.execute("UPDATE presence_intervals SET end_ts=? WHERE id=?", (ts, interval_id))
+
+    def session_intervals(self, session_id: int) -> dict[str, list[tuple[str, str]]]:
+        result: dict[str, list[tuple[str, str]]] = {}
+        for row in self.fetchall(
+                "SELECT student_id, start_ts, end_ts FROM presence_intervals WHERE session_id=? ORDER BY start_ts",
+                (session_id,)):
+            result.setdefault(row["student_id"], []).append((row["start_ts"], row["end_ts"]))
+        return result
+
+    def checkins(self, attendance_date: str, subject_id: str) -> dict:
+        rows = self.fetchall("SELECT * FROM attendance WHERE attendance_date=? AND subject_id=?",
+                             (attendance_date, subject_id))
+        return {r["student_id"]: r for r in rows}
+
+    def students_of_class(self, class_name: str) -> list:
+        return self.fetchall("SELECT * FROM students WHERE class_name=? ORDER BY student_id", (class_name,))
+
+    def class_names(self) -> list[str]:
+        rows = self.fetchall("SELECT DISTINCT class_name FROM students WHERE class_name <> '' ORDER BY class_name")
+        return [r["class_name"] for r in rows]
 
     # ==========================================================
     # Attendance (Đã nâng cấp để hỗ trợ Môn học)
@@ -418,14 +457,7 @@ class DatabaseManager:
         return int(row["total"])
 
     def total_registered_faces(self) -> int:
-
-        row = self.fetchone(
-            """
-            SELECT COUNT(*) AS total
-            FROM face_encodings
-            """
-        )
-
+        row = self.fetchone("SELECT COUNT(DISTINCT student_id) AS total FROM face_samples")
         return int(row["total"])
 
     def get_dashboard_stats(self) -> dict:
@@ -462,20 +494,25 @@ class DatabaseManager:
     # Admin Authentication
     # ==========================
 
-    def verify_admin(self, username: str, password: str) -> bool:
-        """
-        Kiểm tra tài khoản quản trị.
-        Mặc định: admin / admin123
-        """
-        return username == "admin" and password == "admin123"
+    @staticmethod
+    def _hash(password: str) -> str:
+        return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
-    def change_admin_password(self, old_password: str, new_password: str) -> bool:
-        """
-        Đổi mật khẩu admin (demo).
-        """
-        if old_password == "admin123":
-            return True
-        return False
+    def verify_admin(self, username: str, password: str) -> bool:
+        """Đối chiếu với mã băm bcrypt trong bảng admins."""
+        row = self.get_admin(username)
+        if row is None:
+            return False
+        try:
+            return bcrypt.checkpw(password.encode(), row["password"].encode())
+        except ValueError:
+            return False
+
+    def change_admin_password(self, username: str, old_password: str, new_password: str) -> bool:
+        if not self.verify_admin(username, old_password):
+            return False
+        self.execute("UPDATE admins SET password=? WHERE username=?", (self._hash(new_password), username))
+        return True
 
     # ==========================================================
     # Class Schedules (Cấu hình Lịch học)
