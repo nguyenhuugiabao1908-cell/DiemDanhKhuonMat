@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 from utils.database import DatabaseManager
 from utils.presence import format_duration, summarize
 
@@ -12,6 +14,28 @@ SESSION_COLUMNS = ["MSSV", "Họ tên", "Giờ điểm danh", "Điểm danh", "T
                    "Thời gian có mặt", "Tỷ lệ", "Số đoạn", "Đánh giá"]
 SUMMARY_COLUMNS = ["MSSV", "Họ tên", "Số buổi", "Đúng giờ", "Đi muộn", "Vắng",
                    "Tổng thời gian có mặt", "Tỷ lệ trung bình"]
+
+
+def class_learning_dates(db: DatabaseManager, class_name: str, today: date) -> set[str]:
+    """
+    Các ngày học của lớp tính đến hôm nay: theo thời gian học đã khai báo,
+    cộng mọi ngày đã thực sự mở buổi học bằng camera (kể cả ngoài khoảng đó).
+    """
+    dates = {s["session_date"] for s in db.list_sessions(class_name) if s["session_date"] <= today.isoformat()}
+    schedule = db.get_class_schedule(class_name)
+    if not (schedule and schedule.get("start_date") and schedule.get("learning_days")):
+        return dates
+    try:
+        day = date.fromisoformat(schedule["start_date"].strip())
+        end = date.fromisoformat(schedule["end_date"].strip()) if schedule.get("end_date") else today
+        weekdays = {int(x) for x in str(schedule["learning_days"]).split(",") if x.strip()}
+    except ValueError:
+        return dates
+    while day <= min(today, end):
+        if day.weekday() in weekdays:
+            dates.add(day.isoformat())
+        day += timedelta(days=1)
+    return dates
 
 
 def session_report(db: DatabaseManager, session_id: int) -> list[dict]:

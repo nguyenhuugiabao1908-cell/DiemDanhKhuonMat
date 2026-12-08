@@ -22,6 +22,7 @@ from gui.sessions import SessionsFrame
 from gui.training import TrainingFrame
 from utils.database import DatabaseManager
 from utils.helpers import center_window, modern_theme_colors
+from utils.reports import class_learning_dates
 
 
 class DashboardWindow:
@@ -249,39 +250,30 @@ class DashboardWindow:
                 try:
                     sch_data = dict(schedule)
                     st_date = datetime.strptime(sch_data["start_date"].strip(), "%Y-%m-%d").date()
-                    
+
                     en_date = None
                     if sch_data.get("end_date"):
                         en_date = datetime.strptime(sch_data["end_date"].strip(), "%Y-%m-%d").date()
-                        end_bound = min(today_date, en_date)
-                    else:
-                        end_bound = today_date
-                        
-                    # Loại bỏ các lượt điểm danh nằm ngoài khung thời gian của lịch học
+
+                    session_dates = {s["session_date"] for s in self.db.list_sessions(cls_name)}
+
+                    # Loại các lượt nằm ngoài thời gian học, trừ ngày đã thực sự mở buổi học
                     for r in cls_hist:
                         try:
                             r_date = datetime.strptime(r["attendance_date"], "%Y-%m-%d").date()
-                            if r_date >= st_date and (not en_date or r_date <= en_date):
+                            if r["attendance_date"] in session_dates or (
+                                    r_date >= st_date and (not en_date or r_date <= en_date)):
                                 valid_history_rows.append(r)
                         except:
                             valid_history_rows.append(r)
-                            
-                    l_days_str = str(sch_data["learning_days"]).strip()
-                    l_days = [int(x) for x in l_days_str.split(",") if x] if l_days_str else []
-                    
-                    curr = st_date
-                    class_expected_days = 0
-                    
-                    while curr <= end_bound:
-                        if curr.weekday() in l_days:
-                            class_expected_days += 1
-                            valid_learning_dates.add(curr.strftime("%Y-%m-%d"))
-                            if curr == today_date:
-                                classes_learning_today.add(cls_name)
-                        curr += timedelta(days=1)
-                        
-                    expected_total += class_expected_days * len(students_in_cls)
-                    
+
+                    class_dates = class_learning_dates(self.db, cls_name, today_date)
+                    valid_learning_dates |= class_dates
+                    if today_str in class_dates:
+                        classes_learning_today.add(cls_name)
+
+                    expected_total += len(class_dates) * len(students_in_cls)
+
                 except Exception:
                     valid_history_rows.extend(cls_hist)
             else:
@@ -487,25 +479,7 @@ class DashboardWindow:
                 schedule = self.db.get_class_schedule(cls_name)
                 
                 if schedule and schedule.get("start_date") and schedule.get("learning_days"):
-                    try:
-                        sch_data = dict(schedule)
-                        st_date = datetime.strptime(sch_data["start_date"].strip(), "%Y-%m-%d").date()
-                        if sch_data.get("end_date"):
-                            en_date = datetime.strptime(sch_data["end_date"].strip(), "%Y-%m-%d").date()
-                            end_bound = min(today_date, en_date)
-                        else:
-                            end_bound = today_date
-                            
-                        l_days_str = str(sch_data["learning_days"]).strip()
-                        l_days = [int(x) for x in l_days_str.split(",") if x] if l_days_str else []
-                        
-                        curr = st_date
-                        while curr <= end_bound:
-                            if curr.weekday() in l_days:
-                                my_expected += 1
-                            curr += timedelta(days=1)
-                    except:
-                        pass
+                    my_expected = len(class_learning_dates(self.db, cls_name, today_date))
                 else:
                     my_expected = present_days
 

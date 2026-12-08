@@ -5,7 +5,7 @@ import pickle
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -20,7 +20,7 @@ from utils.database import DatabaseManager
 from utils.liveness import BlinkDetector, eye_aspect_ratio
 from utils.presence import summarize
 from utils.recognizer import Recognizer
-from utils.reports import class_summary, session_report
+from utils.reports import class_learning_dates, class_summary, session_report
 from utils.tracking import UNKNOWN, FaceTracker, iou
 from utils.trainer import load_model, make_folds, train
 
@@ -134,6 +134,17 @@ class SessionFlow(DatabaseCase):
         self.db.delete_session(session_id)
         self.assertEqual(self.db.session_intervals(session_id), {})
         self.assertFalse(self.db.attendance_exists("11111111", "2026-12-07", "CV"))
+
+
+class LearningDates(DatabaseCase):
+    def test_session_outside_term_still_counts(self):
+        # Khai giảng ngày mai (thứ Ba tuần sau là 15/12), nhưng hôm nay 08/12 đã mở buổi bằng camera
+        self.db.save_class_schedule("L1", "2026-12-09", "2027-01-09", "1")
+        today = date(2026, 12, 8)
+        self.assertEqual(class_learning_dates(self.db, "L1", today), set())
+        self.db.get_or_create_session("L1", "CV", "2026-12-08", "09:00", "09:30")
+        self.assertEqual(class_learning_dates(self.db, "L1", today), {"2026-12-08"})
+        self.assertEqual(class_learning_dates(self.db, "L1", date(2026, 12, 16)), {"2026-12-08", "2026-12-15"})
 
 
 class FaceData(DatabaseCase):
